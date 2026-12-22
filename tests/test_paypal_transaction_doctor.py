@@ -1152,5 +1152,104 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(summary["net_total"], "115.67")
 
 
+class DiffModeTests(unittest.TestCase):
+    def write(self, text):
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8",
+            newline="")
+        handle.write(text)
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
+    def run_diff(self, old_rows, new_rows, *args):
+        old = self.write(make_text(old_rows))
+        new = self.write(make_text(new_rows))
+        return run_cli([new, "--diff", old, "--as-of",
+                        "2026-12-20"] + list(args))
+
+    OLD = [
+        sale("TXN1"),
+        sale("TXN2", gross="50.00", name="Bob Chen"),
+        sale("TXN3", gross="20.00", name="Carol Diaz"),
+        sale("TXN4", gross="70.00", name="Dan Evans"),
+    ]
+    NEW = [
+        sale("TXN1"),
+        sale("TXN2", gross="50.00", name="Bob Chen",
+             Status="Pending"),
+        sale("TXN3", gross="25.00", name="Carol Diaz"),
+        sale("TXN5", gross="30.00", name="Eve Foster"),
+    ]
+
+    def diff_json(self, old_rows, new_rows):
+        _code, out, _err = self.run_diff(old_rows, new_rows,
+                                         "--format", "json")
+        return json.loads(out)["diff"]
+
+    def test_added_removed_changed_unchanged(self):
+        diff = self.diff_json(self.OLD, self.NEW)
+        self.assertEqual([r["transaction_id"]
+                          for r in diff["added"]], ["TXN5"])
+        self.assertEqual([r["transaction_id"]
+                          for r in diff["removed"]], ["TXN4"])
+        self.assertEqual(diff["unchanged"], 1)
+        changed = {r["transaction_id"]: r["changes"]
+                   for r in diff["changed"]}
+        self.assertEqual(sorted(changed), ["TXN2", "TXN3"])
+        self.assertEqual(changed["TXN2"]["status"],
+                         {"old": "Completed", "new": "Pending"})
+        self.assertNotIn("net", changed["TXN2"])
+        self.assertEqual(changed["TXN3"]["net"]["old"], "18.81")
+        self.assertEqual(changed["TXN3"]["net"]["new"], "23.64")
+
+    def test_identical_downloads_have_no_differences(self):
+        diff = self.diff_json(self.OLD, self.OLD)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["removed"], [])
+        self.assertEqual(diff["changed"], [])
+        self.assertEqual(diff["unchanged"], len(self.OLD))
+
+    def test_rows_without_id_are_skipped_and_counted(self):
+        old = self.OLD + [sale("", name="No Id")]
+        diff = self.diff_json(old, self.OLD)
+        self.assertEqual(diff["removed"], [])
+        self.assertEqual(diff["skipped_without_id"],
+                         {"old": 1, "new": 0})
+
+    def test_text_report_appends_diff_section(self):
+        _code, out, _err = self.run_diff(self.OLD, self.NEW)
+        self.assertIn("Diff against the old download:", out)
+        self.assertIn("Added: 1  Removed: 1  Changed: 2  "
+                      "Unchanged: 1", out)
+        self.assertIn("status Completed -> Pending", out)
+        self.assertIn("net 18.81 -> 23.64", out)
+
+    def test_messy_sample_against_clean_example(self):
+        _code, out, _err = run_cli([
+            os.path.join(EXAMPLES, "clean.csv"), "--diff",
+            os.path.join(EXAMPLES, "sample.csv"),
+            "--format", "json"])
+        diff = json.loads(out)["diff"]
+        self.assertTrue(diff["added"])
+        self.assertTrue(diff["removed"])
+        self.assertTrue(all(r["transaction_id"]
+                            for r in diff["added"] + diff["removed"]))
+
+    def test_missing_old_file_exits_two(self):
+        new = self.write(make_text([sale("TXN1")]))
+        code, _out, err = run_cli([new, "--diff",
+                                   "/nonexistent/old.csv"])
+        self.assertEqual(code, 2)
+        self.assertIn("--diff", err)
+
+    def test_without_diff_output_has_no_diff_block(self):
+        path = self.write(make_text(self.NEW))
+        _code, out, _err = run_cli([path, "--format", "json"])
+        self.assertNotIn("diff", json.loads(out))
+        _code, out, _err = run_cli([path])
+        self.assertNotIn("Diff against", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1525,7 +1525,126 @@ def render_text(summary, findings, opts, as_of):
     return "\n".join(lines) + "\n"
 
 
-def render_json(summary, findings, as_of):
+def _diff_row(row):
+    return {
+        "line": row["line"],
+        "transaction_id": row["transaction_id"] or None,
+        "date": row["date_raw"] or None,
+        "name": row["name"] or None,
+        "type": row["type"] or None,
+        "currency": row["currency"] or None,
+        "status": row["status"] or None,
+        "net": money_text(row["net"]) if row["net_valid"]
+        else (row["net_raw"] or None),
+    }
+
+
+def _by_transaction_id(rows):
+    groups = {}
+    for row in rows:
+        if row["transaction_id"]:
+            groups.setdefault(row["transaction_id"], []).append(row)
+    return groups
+
+
+def diff_rows(old_rows, new_rows):
+    """Compare two activity downloads by transaction id.
+
+    Rows without a transaction id cannot be matched and are
+    counted in "skipped_without_id". When an id appears more
+    than once, rows are paired in file order.
+    """
+    old_groups = _by_transaction_id(old_rows)
+    new_groups = _by_transaction_id(new_rows)
+    added, removed, changed = [], [], []
+    unchanged = 0
+    ids = list(old_groups) + [i for i in new_groups
+                              if i not in old_groups]
+    for txn_id in ids:
+        olds = old_groups.get(txn_id, [])
+        news = new_groups.get(txn_id, [])
+        for index in range(max(len(olds), len(news))):
+            old = olds[index] if index < len(olds) else None
+            new = news[index] if index < len(news) else None
+            if old is None:
+                added.append(_diff_row(new))
+                continue
+            if new is None:
+                removed.append(_diff_row(old))
+                continue
+            fields = {}
+            if old["status"] != new["status"]:
+                fields["status"] = {"old": old["status"] or None,
+                                    "new": new["status"] or None}
+            old_net, new_net = _diff_row(old)["net"], \
+                _diff_row(new)["net"]
+            if old["net_valid"] and new["net_valid"]:
+                net_changed = old["net"] != new["net"]
+            else:
+                net_changed = old_net != new_net
+            if net_changed:
+                fields["net"] = {"old": old_net, "new": new_net}
+            if fields:
+                item = _diff_row(new)
+                item["changes"] = fields
+                changed.append(item)
+            else:
+                unchanged += 1
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged": unchanged,
+        "skipped_without_id": {
+            "old": sum(1 for r in old_rows
+                       if not r["transaction_id"]),
+            "new": sum(1 for r in new_rows
+                       if not r["transaction_id"]),
+        },
+    }
+
+
+def render_diff_text(diff):
+    def label(item):
+        return "%s  %s  %s  %s %s" % (
+            item["transaction_id"] or "-", item["date"] or "-",
+            item["name"] or "-", item["net"] or "-",
+            item["currency"] or "")
+
+    lines = ["", "Diff against the old download:",
+             "  Added: %d  Removed: %d  Changed: %d  "
+             "Unchanged: %d"
+             % (len(diff["added"]), len(diff["removed"]),
+                len(diff["changed"]), diff["unchanged"])]
+    skipped = diff["skipped_without_id"]
+    if skipped["old"] or skipped["new"]:
+        lines.append(
+            "  Rows without a transaction id are not compared "
+            "(old: %d, new: %d)" % (skipped["old"],
+                                    skipped["new"]))
+    if diff["added"]:
+        lines.append("  Added rows:")
+        for item in diff["added"]:
+            lines.append("    + %s" % label(item).rstrip())
+    if diff["removed"]:
+        lines.append("  Removed rows:")
+        for item in diff["removed"]:
+            lines.append("    - %s" % label(item).rstrip())
+    if diff["changed"]:
+        lines.append("  Changed rows:")
+        for item in diff["changed"]:
+            parts = ["%s %s -> %s" % (
+                name,
+                "-" if change["old"] is None else change["old"],
+                "-" if change["new"] is None else change["new"])
+                for name, change in item["changes"].items()]
+            lines.append("    ~ %s  (%s)"
+                         % (label(item).rstrip(),
+                            "; ".join(parts)))
+    return "\n".join(lines) + "\n"
+
+
+def render_json(summary, findings, as_of, diff=None):
     """Render the JSON report. Money stays exact strings."""
     report = {
         "tool": "paypal-transaction-doctor",
@@ -1534,6 +1653,8 @@ def render_json(summary, findings, as_of):
         "summary": summary,
         "findings": [item.as_dict() for item in findings],
     }
+    if diff is not None:
+        report["diff"] = diff
     return json.dumps(report, indent=2) + "\n"
 
 
@@ -1625,6 +1746,11 @@ def build_parser():
         "--as-of", default=None,
         help="date to compare transaction dates against, "
         "for example 2026-12-20 (default: now)")
+    parser.add_argument(
+        "--diff", metavar="OLD.csv", default=None,
+        help="compare against an older activity download by "
+             "transaction id and report rows added, removed "
+             "and changed in status or net")
     parser.add_argument("--json", action="store_true",
                         help="emit JSON instead of text")
     parser.add_argument("--check", action="store_true",
@@ -1695,15 +1821,27 @@ def main(argv=None):
     except ValueError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
+    diff = None
+    if args.diff is not None:
+        try:
+            old_rows, _old_findings = parse_activity(
+                args.diff, as_of)
+        except (OSError, ValueError) as exc:
+            print("error: --diff %s: %s" % (args.diff, exc),
+                  file=sys.stderr)
+            return 2
+        diff = diff_rows(old_rows, rows)
     findings.extend(audit(rows, as_of, opts))
     summary = summarize(rows, findings)
     report_format = "json" if args.json else args.format
     if report_format == "json":
-        report = render_json(summary, findings, as_of)
+        report = render_json(summary, findings, as_of, diff)
     elif report_format == "csv":
         report = render_csv(findings)
     else:
         report = render_text(summary, findings, opts, as_of)
+        if diff is not None:
+            report += render_diff_text(diff)
     if args.out is not None:
         try:
             with open(args.out, "w", encoding="utf-8") as handle:

@@ -145,6 +145,7 @@ cat activity.csv | python3 paypal_transaction_doctor.py -
 | `--verbose` | off | Show every finding, not just examples |
 | `--max-examples N` | `5` | Example findings per check code in text mode |
 | `--out FILE` | stdout | Write the report to a file |
+| `--diff OLD.csv` | off | Compare against an older activity download by transaction id: rows added, removed, and changed in status or net |
 
 Exit codes: 0 clean at the fail level, 1 findings at or
 above the fail level, 2 file or usage error (missing
